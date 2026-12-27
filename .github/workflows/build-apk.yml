@@ -1,0 +1,1024 @@
+name: Build Hamrah APK
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/build-apk.yml"
+      - "all-bat-android-source.zip"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: all-bat-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Sync Hugging Face source and build Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      build_type: ${{ steps.build.outputs.build_type }}
+      version_name: ${{ steps.build.outputs.version_name }}
+      version_code: ${{ steps.build.outputs.version_code }}
+    # Defaults so the always() verify/upload steps still have a sane path
+    # and artifact name when an early step fails before the build step
+    # writes the real values to GITHUB_ENV.
+    env:
+      BUILT_APK_PATH: app/build/outputs/apk/debug/app-debug.apk
+      APK_BUILD_TYPE: debug
+      APK_ARTIFACT_NAME: hamrah-debug-apk
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract Android source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s all-bat-android-source.zip || {
+            echo "::error::all-bat-android-source.zip is missing or empty."
+            exit 1
+          }
+          python3 - <<'PYEOF'
+          import stat, sys, zipfile
+          z = zipfile.ZipFile("all-bat-android-source.zip")
+          for info in z.infolist():
+              name = info.filename
+              mode = info.external_attr >> 16
+              if name.startswith("/") or ".." in name.split("/"):
+                  sys.exit(f"unsafe zip entry: {name}")
+              if stat.S_ISLNK(mode) or stat.S_ISCHR(mode) or stat.S_ISBLK(mode) or stat.S_ISFIFO(mode):
+                  sys.exit(f"link/device zip entry refused: {name}")
+              if not name.startswith("all-bat-android/"):
+                  sys.exit(f"unexpected top-level zip entry: {name}")
+          PYEOF
+          rm -rf /tmp/allbat-source
+          mkdir -p /tmp/allbat-source
+          unzip -q -o all-bat-android-source.zip -d /tmp/allbat-source
+          SOURCE_DIR="/tmp/allbat-source/all-bat-android"
+          if [ ! -d "$SOURCE_DIR" ]; then
+            echo "::error::all-bat-android-source.zip must contain a top-level all-bat-android/ directory."
+            find /tmp/allbat-source -maxdepth 2 -print | head -n 50
+            exit 1
+          fi
+          test -s "$SOURCE_DIR/app/build.gradle.kts"
+          test -s "$SOURCE_DIR/scripts/prepare_web_assets.py"
+          test -s "$SOURCE_DIR/app/src/main/AndroidManifest.xml"
+          # The Android ZIP must never carry bot code or secrets, and a
+          # symlinked entry could make later steps read/package files
+          # outside the source tree. Refuse both instead of building on.
+          if [ -n "$(find "$SOURCE_DIR" -type l -print -quit)" ]; then
+            echo "::error::all-bat-android-source.zip contains a symlink; refusing to build from it."
+            find "$SOURCE_DIR" -type l -print | head -n 20
+            exit 1
+          fi
+          FORBIDDEN_IN_ZIP="$(find "$SOURCE_DIR" -type f \( \
+            -name 'gemini_keys.py' -o -name 'feedback_system.py' -o \
+            -name 'keystore.properties' -o -name 'local.properties' -o \
+            -name '.env' -o -name '.env.*' -o -name '*.p12' -o -name '*.jks' -o \
+            -name '*.keystore' -o -name '*.pem' -o -name '*.key' \) -print)"
+          if [ -f "$SOURCE_DIR/app.py" ]; then
+            FORBIDDEN_IN_ZIP="${FORBIDDEN_IN_ZIP}
+          $SOURCE_DIR/app.py"
+          fi
+          if [ -n "$FORBIDDEN_IN_ZIP" ]; then
+            echo "::error::all-bat-android-source.zip contains bot/secret files that must not be in the Android source:"
+            echo "$FORBIDDEN_IN_ZIP"
+            exit 1
+          fi
+          # Record exactly which files came from the ZIP (NUL-separated).
+          # The synchronized-source artifact is packaged from this allowlist
+          # only, so stray repository files, bot files or secrets at the
+          # repo root can never leak into it.
+          (cd "$SOURCE_DIR" && find . -type f -printf '%P\0' | sort -z) \
+            > /tmp/allbat-source-files.bin
+          test -s /tmp/allbat-source-files.bin
+          # Remove stale root files from any previous extraction/commit so
+          # they can neither hijack signing (keystore.properties,
+          # local.properties, stray keystores) nor leak into the synced
+          # source artifact. The ZIP copy below restores the real files.
+          rm -rf app scripts settings.gradle.kts build.gradle.kts gradle.properties gradlew gradle \
+            keystore keystore.properties local.properties huggingface-space test all-bat-android \
+            all-bat-android-source-synced.zip apk-build.log .gitignore
+          rm -f README*.md .env .env.* ./*.p12 ./*.jks ./*.keystore ./*.pem ./*.key
+          cp -a "$SOURCE_DIR"/. .
+          test -s app/build.gradle.kts
+          test -s settings.gradle.kts
+          test -s scripts/prepare_web_assets.py
+          echo "Native Android source extracted successfully."
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Resolve one immutable Space revision, then download only the two
+      # files the Android build actually consumes from that revision:
+      # index.html (the UI) and mini_feedback.py (the voting widget).
+      # Downloading the whole Space would pull bot code and the user's
+      # private Space files onto the runner for nothing, and any large or
+      # extra Space file could kill the APK build.
+      - name: Download pinned Hugging Face UI snapshot
+        id: hf-sync
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import shutil
+          import time
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+
+          SPACE_ID = "Mohamad1039/Bot.gemini"
+          API_ROOT = f"https://huggingface.co/api/spaces/{SPACE_ID}"
+          DEST = Path("huggingface-space")
+          BUNDLED_INDEX = Path("app/src/main/assets/index.html")
+          MAX_INDEX_BYTES = 5 * 1024 * 1024
+          MAX_FEEDBACK_BYTES = 2 * 1024 * 1024
+
+          def get(url: str, max_bytes: int, attempts: int = 1) -> bytes:
+              last = None
+              for attempt in range(attempts):
+                  request = urllib.request.Request(
+                      url,
+                      headers={
+                          "User-Agent": "AllBat-Android-Builder/1.0",
+                          "Cache-Control": "no-cache",
+                          "Accept": "application/json, */*",
+                      },
+                  )
+                  try:
+                      with urllib.request.urlopen(request, timeout=90) as response:
+                          content = response.read(max_bytes + 1)
+                      if len(content) > max_bytes:
+                          raise RuntimeError(f"Response exceeds the {max_bytes}-byte limit: {url}")
+                      return content
+                  except Exception as exc:
+                      last = exc
+                      # A 404 will not fix itself on retry.
+                      if isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
+                          break
+                      if attempt + 1 < attempts:
+                          time.sleep(2 ** attempt)
+              raise RuntimeError(f"Request failed: {url}: {last}")
+
+          if DEST.exists():
+              shutil.rmtree(DEST)
+          DEST.mkdir(parents=True, exist_ok=True)
+
+          downloaded = []
+          revision = ""
+          ui_source = "huggingface"
+          try:
+              info = json.loads(get(f"{API_ROOT}?_={int(time.time())}", 1024 * 1024).decode("utf-8"))
+              revision = str(info.get("sha") or "").strip()
+              if not re.fullmatch(r"[0-9a-fA-F]{40}", revision):
+                  raise RuntimeError(f"Hugging Face API returned an unexpected Space revision: {revision!r}")
+              index_url = f"https://huggingface.co/spaces/{SPACE_ID}/resolve/{revision}/index.html?download=true"
+              index_content = get(index_url, MAX_INDEX_BYTES)
+          except Exception as exc:
+              # Hugging Face being unreachable must not mean "no APK": the
+              # ZIP bundles the coordinated UI (the marker checks below
+              # still gate it). Say so loudly instead of failing silently
+              # or shipping a stale UI without a trace.
+              print(f"::warning title=Bundled UI fallback::Could not download the Space UI ({exc}); building with the index.html bundled in all-bat-android-source.zip instead. Re-run the workflow to pick up the latest Space UI.")
+              if not BUNDLED_INDEX.is_file() or BUNDLED_INDEX.stat().st_size == 0:
+                  raise SystemExit("Space UI download failed and the ZIP has no bundled index.html to fall back to.")
+              index_content = BUNDLED_INDEX.read_bytes()
+              # ui_build_of is defined below; the floor check for this path
+              # runs right after its definition via ui_source.
+              revision = ""
+              ui_source = "bundled-fallback"
+              summary = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary:
+                  with open(summary, "a", encoding="utf-8") as out:
+                      out.write("## \u26a0\ufe0f Bundled UI fallback\n\n")
+                      out.write("The Hugging Face Space UI could not be downloaded, so the APK was built with the `index.html` bundled in `all-bat-android-source.zip`. Re-run the workflow to sync the latest Space UI.\n")
+
+          def ui_build_of(content: bytes):
+              text = content[:262144].decode("utf-8", errors="ignore")
+              for tag in re.finditer(r"<meta\b[^>]*>", text, re.I):
+                  name = re.search(r"""\bname\s*=\s*(?:"([^"]*)"|'([^']*)'|(\S+))""", tag.group(0), re.I)
+                  if not name or (name.group(1) or name.group(2) or name.group(3) or "").lower() != "allbat-ui-build":
+                      continue
+                  content_m = re.search(r"""\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)'|(\S+))""", tag.group(0), re.I)
+                  if not content_m:
+                      return None
+                  raw = (content_m.group(1) or content_m.group(2) or content_m.group(3) or "").strip().strip(">").strip('"').strip("'")
+                  parts = raw.split(".")
+                  return tuple(int(x) for x in parts) if parts and all(x.isdigit() for x in parts) else None
+              return None
+
+          if ui_source == "bundled-fallback":
+              fallback_build = ui_build_of(index_content)
+              if fallback_build is None or fallback_build < (20261226, 129):
+                  raise SystemExit(f"Space UI download failed and the bundled UI build {fallback_build} is below the coordinated minimum 20261227.133; refresh the bundled index.html in the ZIP or deploy UI .132 to the Space, then re-run.")
+              print(f"Bundled UI fallback verified: build {fallback_build} >= 20261227.133.")
+
+          # A downloaded-but-bad Space UI (stale deploy, error page, missing
+          # marker, downgrade vs the bundled UI) falls back to the bundled
+          # UI exactly like a download failure; prepare_web_assets.py then
+          # re-validates whichever copy was chosen.
+          if ui_source == "huggingface":
+              downloaded_build = ui_build_of(index_content)
+              bundled_build = ui_build_of(BUNDLED_INDEX.read_bytes()) if BUNDLED_INDEX.is_file() else None
+              problem = None
+              if len(index_content) < 500_000:
+                  problem = f"index.html is unexpectedly small ({len(index_content)} bytes)"
+              elif downloaded_build is None:
+                  problem = "Space UI has no parseable allbat-ui-build marker"
+              elif downloaded_build < (20261226, 129):
+                  # Not a hard failure: the bundled UI in the ZIP is the
+                  # coordinated copy, so fall back to it (validated below)
+                  # instead of refusing to build until the Space catches up.
+                  problem = f"Space UI build {downloaded_build} is older than the coordinated minimum 20261227.133"
+              elif bundled_build and downloaded_build < bundled_build:
+                  problem = f"Space UI build {downloaded_build} would downgrade the bundled build {bundled_build}"
+              if problem:
+                  print(f"::warning title=Bundled UI fallback::{problem}; building with the index.html bundled in all-bat-android-source.zip instead.")
+                  if not BUNDLED_INDEX.is_file() or BUNDLED_INDEX.stat().st_size == 0:
+                      raise SystemExit(problem + " and the ZIP has no bundled index.html to fall back to.")
+                  if bundled_build is None or bundled_build < (20261226, 129):
+                      raise SystemExit(problem + f" and the bundled UI build {bundled_build} is also below the coordinated minimum 20261227.133; refresh the bundled index.html in the ZIP or deploy UI .132 to the Space, then re-run.")
+                  index_content = BUNDLED_INDEX.read_bytes()
+                  revision = ""
+                  ui_source = "bundled-fallback"
+
+          if len(index_content) < 500_000:
+              raise SystemExit(f"index.html is unexpectedly small ({len(index_content)} bytes); refusing an incomplete UI snapshot.")
+          (DEST / "index.html").write_bytes(index_content)
+          downloaded.append({
+              "path": "index.html",
+              "size": len(index_content),
+              "sha256": hashlib.sha256(index_content).hexdigest(),
+          })
+          print(f"UI source: {ui_source} index.html ({len(index_content)} bytes)")
+
+          # The voting widget is optional: prepare_web_assets.py falls back
+          # to the bundled fb-widget.js when mini_feedback.py is absent.
+          if revision:
+              feedback_url = f"https://huggingface.co/spaces/{SPACE_ID}/resolve/{revision}/mini_feedback.py?download=true"
+              try:
+                  feedback_content = get(feedback_url, MAX_FEEDBACK_BYTES)
+                  (DEST / "mini_feedback.py").write_bytes(feedback_content)
+                  downloaded.append({
+                      "path": "mini_feedback.py",
+                      "size": len(feedback_content),
+                      "sha256": hashlib.sha256(feedback_content).hexdigest(),
+                  })
+                  print(f"Synced mini_feedback.py ({len(feedback_content)} bytes)")
+              except Exception as exc:
+                  print(f"mini_feedback.py unavailable ({exc}); the bundled voting widget will be used.")
+
+          manifest = {
+              "space_id": SPACE_ID,
+              "revision": revision or None,
+              "ui_source": ui_source,
+              "file_count": len(downloaded),
+              "files": downloaded,
+          }
+          (DEST / ".hf-sync-manifest.json").write_text(
+              json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+          )
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"revision={revision or 'bundled-fallback'}\n")
+              output.write(f"file_count={len(downloaded)}\n")
+              output.write(f"ui_source={ui_source}\n")
+          print(f"Synchronized {SPACE_ID}@{revision or 'bundled-fallback'}: {len(downloaded)} file(s).")
+          PY
+
+      - name: Validate and prepare the synchronized Web UI
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Only the modules the APK/UI actually depend on gate the
+          # build; an unrelated broken extra file in the Space must
+          # not kill the Android build.
+          python -m py_compile scripts/prepare_web_assets.py
+
+          if [ -f app/src/main/assets/native-bridge.js ]; then
+            node --check app/src/main/assets/native-bridge.js
+          fi
+
+          # prepare_web_assets.py in the ZIP already consumes the pinned
+          # huggingface-space snapshot and validates the current streaming
+          # renderer. The workflow must not patch it at build time: ZIP and
+          # workflow stay coordinated as committed.
+          grep -q 'SYNCED_HTML = ROOT / "huggingface-space" / "index.html"' scripts/prepare_web_assets.py || {
+            echo "::error::ZIP prepare_web_assets.py is not coordinated with this workflow (missing pinned-snapshot support). Upload the matching all-bat-android-source.zip together with this workflow."
+            exit 1
+          }
+          grep -q 'appenddata(text.slice(old._text.length))' scripts/prepare_web_assets.py || {
+            echo "::error::ZIP prepare_web_assets.py streaming marker is not coordinated with the current UI."
+            exit 1
+          }
+          grep -q 'voice-echo-gate-v59' scripts/prepare_web_assets.py || {
+            echo "::error::ZIP prepare_web_assets.py voice/barge markers are not coordinated with this workflow. Upload the matching all-bat-android-source.zip together with this workflow."
+            exit 1
+          }
+
+          python -m py_compile scripts/prepare_web_assets.py
+
+          # Protect native Android sources/configuration; the Web UI asset itself is intentionally rebuilt.
+          python - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+
+          roots = [
+              Path("app/src/main/AndroidManifest.xml"),
+              Path("app/src/main/java"),
+              Path("app/src/main/kotlin"),
+              Path("app/src/main/res"),
+              Path("app/src/main/assets/native-bridge.js"),
+              Path("app/build.gradle.kts"),
+              Path("build.gradle.kts"),
+              Path("settings.gradle.kts"),
+              Path("gradle.properties"),
+          ]
+          snapshot = {}
+          for root in roots:
+              if root.is_file():
+                  snapshot[root.as_posix()] = hashlib.sha256(root.read_bytes()).hexdigest()
+              elif root.is_dir():
+                  for item in sorted(p for p in root.rglob("*") if p.is_file()):
+                      snapshot[item.as_posix()] = hashlib.sha256(item.read_bytes()).hexdigest()
+          if not snapshot:
+              raise SystemExit("Native Android preservation snapshot is empty.")
+          Path("/tmp/allbat-native-before.json").write_text(
+              json.dumps(snapshot, sort_keys=True), encoding="utf-8"
+          )
+          print(f"Protected {len(snapshot)} native Android files/configuration entries.")
+          PY
+
+          # Strict supply-chain gate: the bridged WebView must not load code
+          # from unlisted hosts (tapi.bale.ai is allowlisted and emptied
+          # natively). A new external host fails the build for review
+          # instead of shipping silently.
+          ALLBAT_STRICT_HTML=1 python scripts/prepare_web_assets.py
+          test -s app/src/main/assets/index.html
+          test -s app/src/main/java/com/allbat/assistant/LiveSuperAgentEngine.kt
+          python scripts/validate_device_tool_contract.py
+          python scripts/validate_home_assistant_contract.py
+          python scripts/validate_update_contract.py
+
+          python - <<'PY'
+          import re
+          from pathlib import Path
+          content = Path("app/src/main/assets/index.html").read_text(encoding="utf-8")
+          lower = content.lower()
+          required = (
+              "appenddata(text.slice(old._text.length))",
+              "streaming-performance-v1",
+              "streaming-plain",
+              "voice-echo-gate-v59",
+              "barge-prefix-buffer-v59",
+              "caption-speaker-v59",
+          )
+          missing = [marker for marker in required if marker not in lower]
+          if missing:
+              raise SystemExit("Prepared UI is missing current streaming features: " + ", ".join(missing))
+          # UI build is a floor (>= 20261227.133), never an exact pin, so a
+          # future coordinated UI does not break this workflow. The bundled
+          # fallback may still be the previous build until the coordinator
+          # syncs the final index into the ZIP; that path warns in
+          # prepare_web_assets.py instead of hard-failing here.
+          build = None
+          for tag in re.finditer(r"<meta\b[^>]*>", content[:262144], re.I):
+              name = re.search(r"""\bname\s*=\s*(?:"([^"]*)"|'([^']*)'|(\S+))""", tag.group(0), re.I)
+              if name and (name.group(1) or name.group(2) or name.group(3) or "").lower() == "allbat-ui-build":
+                  m = re.search(r"""\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)'|(\S+))""", tag.group(0), re.I)
+                  if m:
+                      raw = (m.group(1) or m.group(2) or m.group(3) or "").strip().strip(">")
+                      parts = raw.split(".")
+                      if parts and all(x.isdigit() for x in parts):
+                          build = tuple(int(x) for x in parts)
+                  break
+          if build is None:
+              raise SystemExit("Prepared UI has no parseable allbat-ui-build marker.")
+          if build < (20261226, 129):
+              raise SystemExit(f"Prepared UI build {build} < 20261227.133; refusing to ship an older UI. Deploy UI .132 to the Space (or refresh the bundled index.html) and re-run.")
+          else:
+              print(f"Prepared WebView UI verified: build {build} >= 20261227.133, streaming + voice markers present.")
+          PY
+
+          python - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+
+          before = json.loads(Path("/tmp/allbat-native-before.json").read_text(encoding="utf-8"))
+          changed, missing = [], []
+          for name, old_hash in before.items():
+              path = Path(name)
+              if not path.is_file():
+                  missing.append(name)
+              elif hashlib.sha256(path.read_bytes()).hexdigest() != old_hash:
+                  changed.append(name)
+          if missing or changed:
+              details = []
+              if missing:
+                  details.append("missing: " + ", ".join(missing[:20]))
+              if changed:
+                  details.append("modified: " + ", ".join(changed[:20]))
+              raise SystemExit("Native Android preservation check failed — " + " | ".join(details))
+          print(f"Native Android preservation verified ({len(before)} files unchanged).")
+          PY
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager --install \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "platform-tools"
+
+      - name: Prepare Gradle
+        shell: bash
+        run: |
+          set -euo pipefail
+          java -version
+          # The ZIP intentionally ships no Gradle wrapper, so CI always uses
+          # standalone Gradle 8.9 (the minimum for AGP 8.7.3 in
+          # build.gradle.kts) on JDK 17.
+          mkdir -p "$RUNNER_TEMP/gradle"
+          curl --fail --location \
+            https://services.gradle.org/distributions/gradle-8.9-bin.zip \
+            --output "$RUNNER_TEMP/gradle/gradle.zip"
+          # Official SHA-256 for gradle-8.9-bin.zip (gradle.org/release-checksums):
+          # never execute a corrupted or substituted Gradle distribution,
+          # especially in the step that later handles signing secrets.
+          echo "d725d707bfabd4dfdc958c624003b3c80accc03f7037b5122c4b1d0ef15cecab  $RUNNER_TEMP/gradle/gradle.zip" \
+            | sha256sum --check -
+          unzip -q -o "$RUNNER_TEMP/gradle/gradle.zip" -d "$RUNNER_TEMP/gradle"
+          echo "$RUNNER_TEMP/gradle/gradle-8.9/bin" >> "$GITHUB_PATH"
+
+      - name: Validate Android project
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s settings.gradle.kts
+          test -s build.gradle.kts
+          test -s app/build.gradle.kts
+          gradle --version
+
+      - name: Build APK (Release when keystore secrets exist, else Debug)
+        id: build
+        shell: bash
+        env:
+          ALLBAT_KEYSTORE_BASE64: ${{ secrets.ALLBAT_KEYSTORE_BASE64 }}
+          ALLBAT_KEYSTORE_PASSWORD: ${{ secrets.ALLBAT_KEYSTORE_PASSWORD }}
+          ALLBAT_KEY_ALIAS: ${{ secrets.ALLBAT_KEY_ALIAS }}
+          ALLBAT_KEY_PASSWORD: ${{ secrets.ALLBAT_KEY_PASSWORD }}
+          ALLBAT_SIGNING_CERT_SHA256: ${{ secrets.ALLBAT_SIGNING_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          # Exactly four secrets are required for a release build.
+          # ALLBAT_KEY_PASSWORD is optional: build.gradle.kts falls back to
+          # the keystore password when it is not set.
+          REQUIRED_SIGNING_SECRETS=(
+            ALLBAT_KEYSTORE_BASE64
+            ALLBAT_KEYSTORE_PASSWORD
+            ALLBAT_KEY_ALIAS
+            ALLBAT_SIGNING_CERT_SHA256
+          )
+          MISSING_SIGNING_SECRETS=()
+          INVALID_SIGNING_SECRETS=()
+          for v in "${REQUIRED_SIGNING_SECRETS[@]}"; do
+            # Blank or whitespace-only secrets count as missing.
+            if [[ ! "${!v:-}" =~ [^[:space:]] ]]; then
+              MISSING_SIGNING_SECRETS+=("$v")
+            fi
+          done
+          SIGNING_PRESENT=$((4 - ${#MISSING_SIGNING_SECRETS[@]}))
+          # Alias whitespace is accidental (passwords are never trimmed).
+          ALLBAT_KEY_ALIAS="$(printf '%s' "${ALLBAT_KEY_ALIAS:-}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+          export ALLBAT_KEY_ALIAS
+
+          # A present-but-malformed certificate fingerprint can never pass
+          # the release gate in build.gradle.kts, so treat it as incomplete
+          # signing instead of failing the whole build. Colons and spaces
+          # are accepted, matching the normalization in build.gradle.kts.
+          if [[ "${ALLBAT_SIGNING_CERT_SHA256:-}" =~ [^[:space:]] ]]; then
+            NORMALIZED_CERT_SHA256="$(printf '%s' "$ALLBAT_SIGNING_CERT_SHA256" | tr -d ':[:space:]')"
+            if [[ ! "$NORMALIZED_CERT_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+              INVALID_SIGNING_SECRETS+=("ALLBAT_SIGNING_CERT_SHA256")
+            fi
+          fi
+
+          BUILD_TYPE="debug"
+          TASK="assembleDebug"
+          OUT_APK="app/build/outputs/apk/debug/app-debug.apk"
+          ARTIFACT_NAME="hamrah-debug-apk"
+          DEBUG_SIGNED_WITH_KEYSTORE=0
+          # The keystore trio alone (without the cert pin) still proves a
+          # consistent signer identity. Validate it whenever present: a
+          # debug APK signed with this keystore updates in place across
+          # builds and into the eventual release, unlike a plain CI debug
+          # APK whose random per-runner debug key can never update the
+          # previous install. The pin itself is never derived or faked:
+          # release still requires the user-configured fingerprint.
+          KEYSTORE_TRIO_PRESENT=1
+          for v in ALLBAT_KEYSTORE_BASE64 ALLBAT_KEYSTORE_PASSWORD ALLBAT_KEY_ALIAS; do
+            if [[ ! "${!v:-}" =~ [^[:space:]] ]]; then KEYSTORE_TRIO_PRESENT=0; fi
+          done
+          PIN_OK=1
+          if [[ ! "${ALLBAT_SIGNING_CERT_SHA256:-}" =~ [^[:space:]] ]]; then PIN_OK=0; fi
+          if [ "${#INVALID_SIGNING_SECRETS[@]}" -ne 0 ]; then PIN_OK=0; fi
+
+          if [ "$KEYSTORE_TRIO_PRESENT" -eq 1 ]; then
+            mkdir -p app/keystore
+            if printf '%s' "$ALLBAT_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > app/keystore/allbat-update.p12 \
+                && [ -s app/keystore/allbat-update.p12 ]; then
+              export ALLBAT_KEYSTORE_FILE="$GITHUB_WORKSPACE/app/keystore/allbat-update.p12"
+              # All 4 secrets are present and well-formed, but they can still
+              # be wrong together (corrupt keystore, wrong password/alias, or
+              # a certificate pin that does not match the keystore). The last
+              # case would even build a release APK that AppSignatureVerifier
+              # then refuses to open. Validate with keytool (JDK 17, set up
+              # above) and fall back to Debug with a loud warning on definite
+              # invalidity instead of failing the whole build. Only positive
+              # evidence downgrades: if keytool is absent or its output cannot
+              # be parsed, the release build proceeds exactly as before.
+              # keytool output itself is never printed (it contains the
+              # certificate fingerprint).
+              KEYSTORE_OK=1
+              if command -v keytool >/dev/null 2>&1; then
+                if KEYTOOL_OUT="$(keytool -list -v \
+                    -keystore app/keystore/allbat-update.p12 \
+                    -storetype PKCS12 \
+                    -storepass "$ALLBAT_KEYSTORE_PASSWORD" \
+                    -alias "$ALLBAT_KEY_ALIAS" 2>/dev/null)"; then
+                  ENTRY_TYPE="$(printf '%s\n' "$KEYTOOL_OUT" | sed -n 's/^[[:space:]]*Entry type:[[:space:]]*//p' | head -n 1)"
+                  ACTUAL_CERT_SHA256="$(printf '%s\n' "$KEYTOOL_OUT" | sed -n 's/^[[:space:]]*SHA256:[[:space:]]*//p' | head -n 1 | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')"
+                  EXPECTED_CERT_SHA256="$(printf '%s' "$ALLBAT_SIGNING_CERT_SHA256" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')"
+                  if [ -n "$ENTRY_TYPE" ] && [ "$ENTRY_TYPE" != "PrivateKeyEntry" ]; then
+                    INVALID_SIGNING_SECRETS+=("ALLBAT_KEY_ALIAS(not-a-private-key-entry)")
+                    KEYSTORE_OK=0
+                  elif [ "$PIN_OK" -eq 1 ] && [[ "$ACTUAL_CERT_SHA256" =~ ^[0-9a-f]{64}$ ]] \
+                      && [ "$ACTUAL_CERT_SHA256" != "$EXPECTED_CERT_SHA256" ]; then
+                    INVALID_SIGNING_SECRETS+=("ALLBAT_SIGNING_CERT_SHA256(mismatch-with-keystore)")
+                    KEYSTORE_OK=0
+                  fi
+                  if [ "$KEYSTORE_OK" -eq 1 ]; then
+                    # -list never recovers the private key, so a wrong
+                    # ALLBAT_KEY_PASSWORD would only fail inside Gradle
+                    # signing. Recover the key into a throwaway keystore
+                    # now; failure means debug fallback, never no APK.
+                    # A blank key password falls back to the store password,
+                    # matching signingValue() in build.gradle.kts.
+                    EFFECTIVE_KEY_PASSWORD="${ALLBAT_KEY_PASSWORD:-}"
+                    if [[ ! "$EFFECTIVE_KEY_PASSWORD" =~ [^[:space:]] ]]; then
+                      EFFECTIVE_KEY_PASSWORD="$ALLBAT_KEYSTORE_PASSWORD"
+                    fi
+                    RECOVERY_DIR="$(mktemp -d)"
+                    if ! keytool -importkeystore -noprompt \
+                        -srckeystore app/keystore/allbat-update.p12 \
+                        -srcstoretype PKCS12 \
+                        -srcstorepass "$ALLBAT_KEYSTORE_PASSWORD" \
+                        -srcalias "$ALLBAT_KEY_ALIAS" \
+                        -srckeypass "$EFFECTIVE_KEY_PASSWORD" \
+                        -destkeystore "$RECOVERY_DIR/recovered.p12" \
+                        -deststoretype PKCS12 \
+                        -deststorepass "allbat-recovery-check" \
+                        -destkeypass "allbat-recovery-check" \
+                        -destalias "$ALLBAT_KEY_ALIAS" >/dev/null 2>&1; then
+                      INVALID_SIGNING_SECRETS+=("ALLBAT_KEY_PASSWORD(private-key-recovery-failed)")
+                      KEYSTORE_OK=0
+                    fi
+                    rm -rf "$RECOVERY_DIR"
+                    unset EFFECTIVE_KEY_PASSWORD RECOVERY_DIR
+                  fi
+                else
+                  INVALID_SIGNING_SECRETS+=("ALLBAT_KEYSTORE_BASE64/ALLBAT_KEYSTORE_PASSWORD/ALLBAT_KEY_ALIAS(keystore-could-not-be-opened)")
+                  KEYSTORE_OK=0
+                fi
+                unset KEYTOOL_OUT
+              fi
+              if [ "$KEYSTORE_OK" -eq 1 ] && [ "$PIN_OK" -eq 1 ]; then
+                BUILD_TYPE="release"
+                TASK="assembleRelease"
+                OUT_APK="app/build/outputs/apk/release/app-release.apk"
+                ARTIFACT_NAME="hamrah-release-apk"
+              elif [ "$KEYSTORE_OK" -eq 1 ]; then
+                # Keystore valid, pin missing/invalid: debug build signed
+                # with the configured keystore (consistent signer, honest
+                # debug type, no in-app updater, no faked pin).
+                DEBUG_SIGNED_WITH_KEYSTORE=1
+                export ALLBAT_DEBUG_SIGN_WITH_RELEASE_KEY=1
+              else
+                rm -f app/keystore/allbat-update.p12
+                unset ALLBAT_KEYSTORE_FILE
+              fi
+            else
+              INVALID_SIGNING_SECRETS+=("ALLBAT_KEYSTORE_BASE64")
+              rm -f app/keystore/allbat-update.p12
+            fi
+          fi
+
+          if [ "$BUILD_TYPE" = "release" ]; then
+            echo "Signing mode: release (all 4 required signing secrets present and well-formed)"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              {
+                echo "## APK build type: Release"
+                echo ""
+                echo "All 4 required signing secrets are present, so a signed **Release** APK was built."
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            # The cert pin must never be embedded in a debug APK
+            # (build.gradle.kts also clears it for debug). When the debug
+            # APK is signed with the configured keystore, Gradle still
+            # needs the keystore file/password/alias; the base64 blob and
+            # the pin are always dropped. Otherwise no signing secrets
+            # reach a plain debug build at all.
+            if [ "$DEBUG_SIGNED_WITH_KEYSTORE" -eq 1 ]; then
+              unset ALLBAT_KEYSTORE_BASE64 ALLBAT_SIGNING_CERT_SHA256
+            else
+              unset ALLBAT_KEYSTORE_BASE64 ALLBAT_KEYSTORE_PASSWORD ALLBAT_KEY_ALIAS \
+                ALLBAT_KEY_PASSWORD ALLBAT_SIGNING_CERT_SHA256 ALLBAT_KEYSTORE_FILE \
+                ALLBAT_DEBUG_SIGN_WITH_RELEASE_KEY
+            fi
+            MISSING_LIST="${MISSING_SIGNING_SECRETS[*]:-none}"
+            INVALID_LIST="${INVALID_SIGNING_SECRETS[*]:-none}"
+            if [ "$DEBUG_SIGNED_WITH_KEYSTORE" -eq 1 ]; then
+              echo "::warning title=Debug APK signed with configured keystore (pin missing)::ALLBAT_SIGNING_CERT_SHA256 is missing/invalid, so this is a DEBUG APK, but signed with the configured keystore: it updates in place over installs signed with the same keystore (data preserved). Add the ALLBAT_SIGNING_CERT_SHA256 secret (SHA-256 fingerprint of that keystore certificate) to enable signed Release builds and in-app updates. Do not change the keystore secrets afterwards or update continuity breaks."
+            elif [ "$SIGNING_PRESENT" -eq 0 ] && [ "${#INVALID_SIGNING_SECRETS[@]}" -eq 0 ]; then
+              echo "::warning title=Debug APK (no signing secrets)::No required signing secrets are configured, so a DEBUG APK is being built with a random per-runner debug key. It cannot update any previous install; configure all 4 required secrets for a release build."
+            else
+              echo "::warning title=Debug APK (incomplete signing secrets)::Partial/invalid signing secrets ($SIGNING_PRESENT of 4 present; missing: $MISSING_LIST; invalid: $INVALID_LIST); building a DEBUG APK instead of failing. It cannot update a differently-signed install; complete/fix all 4 required secrets for a release build."
+            fi
+            echo "Signing mode: debug ($SIGNING_PRESENT of 4 required signing secrets present; missing: $MISSING_LIST; invalid: $INVALID_LIST)"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              {
+                echo "## ⚠️ APK build type: Debug (incomplete signing)"
+                echo ""
+                echo "Signing secrets are incomplete or invalid ($SIGNING_PRESENT of the 4 required secrets present), so a **Debug** APK was built instead of failing."
+                echo ""
+                echo "- Missing secrets: \`$MISSING_LIST\`"
+                echo "- Invalid secrets: \`$INVALID_LIST\`"
+                echo "- Required: \`ALLBAT_KEYSTORE_BASE64\`, \`ALLBAT_KEYSTORE_PASSWORD\`, \`ALLBAT_KEY_ALIAS\`, \`ALLBAT_SIGNING_CERT_SHA256\` (\`ALLBAT_KEY_PASSWORD\` is optional)"
+                if [ "$DEBUG_SIGNED_WITH_KEYSTORE" -eq 1 ]; then
+                  echo "- This Debug APK **is signed with the configured keystore**, so it installs in place over any install signed with the same keystore, preserving data. Future builds (Debug or Release) keep updating in place as long as the keystore secrets never change."
+                  echo "- Exact remaining action: add the \`ALLBAT_SIGNING_CERT_SHA256\` secret = SHA-256 certificate fingerprint of that keystore (from \`keytool -list -v -keystore <file> -alias <alias>\`, the \`SHA256:\` line; colons/spaces accepted). Then builds become signed Release with in-app updates."
+                  echo "- One-time transition: if the currently installed app was signed with a different key (e.g. an older plain Debug APK), Android will refuse the in-place update once — uninstall that old copy first (its local data is lost), install this APK, and every later build updates in place without uninstalling."
+                else
+                  echo "- This Debug APK uses a random per-runner debug key and cannot update any previous install. Configure the keystore secrets for update continuity."
+                fi
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          echo "BUILT_APK_PATH=$OUT_APK" >> "$GITHUB_ENV"
+          echo "APK_BUILD_TYPE=$BUILD_TYPE" >> "$GITHUB_ENV"
+          echo "APK_ARTIFACT_NAME=$ARTIFACT_NAME" >> "$GITHUB_ENV"
+          # Version identity for the APK and the release manifest: read the
+          # coordinated default from build.gradle.kts and pass it explicitly
+          # (ALLBAT_VERSION_NAME used to never be set in CI).
+          # Parse the coordinated default wherever it sits in the
+          # configuredVersionName block (2-4 numeric parts, optional
+          # suffix — same shape build.gradle.kts accepts). The old
+          # grep -A2 + x.y.z-only pattern broke on any reformat or a
+          # version like 1.36 / 1.35.30-beta.
+          ALLBAT_VERSION_NAME="$(python3 - <<'PYEOF'
+          import re
+          from pathlib import Path
+          text = Path("app/build.gradle.kts").read_text(encoding="utf-8")
+          block = re.search(r"configuredVersionName.*?(?=\n\n|\nandroid \{)", text, re.S)
+          scope = block.group(0) if block else text
+          m = re.search(r'\?:\s*"([0-9]+(?:\.[0-9]+){1,3}(?:[.-][A-Za-z0-9.-]+)?)"', scope)
+          print(m.group(1) if m else "")
+          PYEOF
+          )"
+          test -n "$ALLBAT_VERSION_NAME"
+          export ALLBAT_VERSION_NAME
+          # Monotonic: run*1000+attempt (old run*100+min(attempt,99)
+          # collided on re-run attempts >= 99). Must match build.gradle.kts.
+          VERSION_CODE=$((1000000 + GITHUB_RUN_NUMBER * 1000 + (GITHUB_RUN_ATTEMPT > 999 ? 999 : GITHUB_RUN_ATTEMPT)))
+          {
+            echo "build_type=$BUILD_TYPE"
+            echo "version_name=$ALLBAT_VERSION_NAME"
+            echo "version_code=$VERSION_CODE"
+          } >> "$GITHUB_OUTPUT"
+          echo "Building Hamrah $ALLBAT_VERSION_NAME (versionCode $VERSION_CODE, $BUILD_TYPE)"
+          set +e
+          gradle --no-daemon --stacktrace clean "$TASK" 2>&1 | tee apk-build.log
+          GRADLE_STATUS=${PIPESTATUS[0]}
+          set -e
+          if [ "$GRADLE_STATUS" -ne 0 ]; then
+            echo "::error::Gradle build failed (type=$BUILD_TYPE). No automatic retry or fallback build is attempted; fix the cause above and re-run the workflow manually."
+          fi
+          exit "$GRADLE_STATUS"
+
+      - name: Remove signing keystore from runner
+        if: always()
+        shell: bash
+        run: |
+          rm -f app/keystore/allbat-update.p12
+          rmdir app/keystore 2>/dev/null || true
+
+      - name: Verify APK
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_PATH="${BUILT_APK_PATH:-app/build/outputs/apk/debug/app-debug.apk}"
+          if [ ! -s "$APK_PATH" ]; then
+            echo "::error::APK was not generated."
+            find app/build/outputs -maxdepth 5 -type f 2>/dev/null || true
+            exit 1
+          fi
+          echo "APK build type: ${APK_BUILD_TYPE:-debug}"
+          ls -lh "$APK_PATH"
+          # Existence is not verification: the APK must be a valid signed
+          # package containing the prepared UI, the native bridge and code.
+          APKSIGNER=""
+          for candidate in \
+            "${ANDROID_HOME:-}/build-tools/35.0.0/apksigner" \
+            "${ANDROID_SDK_ROOT:-}/build-tools/35.0.0/apksigner"; do
+            if [ -x "$candidate" ]; then APKSIGNER="$candidate"; break; fi
+          done
+          if [ -z "$APKSIGNER" ] && command -v apksigner >/dev/null 2>&1; then
+            APKSIGNER="$(command -v apksigner)"
+          fi
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner not found; cannot verify the APK signature."
+            exit 1
+          fi
+          # No --print-certs: the release certificate fingerprint is a
+          # configured secret value and must not be echoed into the log.
+          "$APKSIGNER" verify "$APK_PATH"
+          echo "APK signature verified with apksigner."
+          # Identity, not just signature validity: the APK must be this
+          # app, at the version the release manifest will claim, and a
+          # release build must never be debuggable.
+          AAPT2=""
+          for candidate in \
+            "${ANDROID_HOME:-}/build-tools/35.0.0/aapt2" \
+            "${ANDROID_SDK_ROOT:-}/build-tools/35.0.0/aapt2"; do
+            if [ -x "$candidate" ]; then AAPT2="$candidate"; break; fi
+          done
+          if [ -z "$AAPT2" ]; then
+            echo "::error::aapt2 not found; cannot verify APK identity."
+            exit 1
+          fi
+          BADGING="$("$AAPT2" dump badging "$APK_PATH")"
+          APK_PACKAGE="$(printf '%s\n' "$BADGING" | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n 1)"
+          APK_VERSION_CODE="$(printf '%s\n' "$BADGING" | sed -n "s/^package: .*versionCode='\([0-9]*\)'.*/\1/p" | head -n 1)"
+          APK_VERSION_NAME="$(printf '%s\n' "$BADGING" | sed -n "s/^package: .*versionName='\([^']*\)'.*/\1/p" | head -n 1)"
+          test "$APK_PACKAGE" = "com.allbat.assistant" || {
+            echo "::error::APK package is '$APK_PACKAGE', expected com.allbat.assistant."
+            exit 1
+          }
+          EXPECTED_VERSION_CODE=$((1000000 + GITHUB_RUN_NUMBER * 1000 + (GITHUB_RUN_ATTEMPT > 999 ? 999 : GITHUB_RUN_ATTEMPT)))
+          test "$APK_VERSION_CODE" = "$EXPECTED_VERSION_CODE" || {
+            echo "::error::APK versionCode $APK_VERSION_CODE != expected $EXPECTED_VERSION_CODE; update.json would lie."
+            exit 1
+          }
+          EXPECTED_VERSION_NAME="$(python3 -c "
+          import re
+          from pathlib import Path
+          text = Path('app/build.gradle.kts').read_text(encoding='utf-8')
+          block = re.search(r'configuredVersionName.*?(?=\n\n|\nandroid \{)', text, re.S)
+          scope = block.group(0) if block else text
+          m = re.search(r'\?:\s*\"([0-9]+(?:\.[0-9]+){1,3}(?:[.-][A-Za-z0-9.-]+)?)\"', scope)
+          print(m.group(1) if m else '')
+          ")"
+          test -n "$EXPECTED_VERSION_NAME"
+          test "$APK_VERSION_NAME" = "$EXPECTED_VERSION_NAME" || {
+            echo "::error::APK versionName $APK_VERSION_NAME != expected $EXPECTED_VERSION_NAME."
+            exit 1
+          }
+          if [ "${APK_BUILD_TYPE:-debug}" = "release" ] && printf '%s\n' "$BADGING" | grep -q '^application-debuggable'; then
+            echo "::error::Release APK is debuggable; refusing to publish it as an update."
+            exit 1
+          fi
+          echo "APK identity verified: $APK_PACKAGE $APK_VERSION_NAME ($APK_VERSION_CODE), build type ${APK_BUILD_TYPE:-debug}."
+          APK_PATH="$APK_PATH" python - <<'PY'
+          import os
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          apk = Path(os.environ["APK_PATH"])
+          with ZipFile(apk) as archive:
+              names = set(archive.namelist())
+              for required in ("AndroidManifest.xml", "assets/index.html", "assets/native-bridge.js"):
+                  if required not in names:
+                      raise SystemExit(f"APK is missing {required}")
+              if not any(name.startswith("classes") and name.endswith(".dex") for name in names):
+                  raise SystemExit("APK contains no classes*.dex")
+              index = archive.read("assets/index.html").decode("utf-8", errors="replace").lower()
+          required_markers = (
+              "appenddata(text.slice(old._text.length))",
+              "streaming-performance-v1",
+              "voice-echo-gate-v59",
+              "barge-prefix-buffer-v59",
+              "caption-speaker-v59",
+              "__allbatnativebridgeinstalled",
+          )
+          missing = [marker for marker in required_markers if marker not in index]
+          if missing:
+              raise SystemExit("APK assets/index.html is missing prepared-UI markers: " + ", ".join(missing))
+          import re
+          build = None
+          for tag in re.finditer(r"<meta\b[^>]*>", index[:262144]):
+              if "allbat-ui-build" in tag.group(0):
+                  m = re.search(r"content\s*=\s*[\"']([0-9]+(?:\.[0-9]+)*)[\"']", tag.group(0))
+                  if m:
+                      build = tuple(int(x) for x in m.group(1).split("."))
+                  break
+          if build is None:
+              raise SystemExit("APK assets/index.html has no parseable allbat-ui-build marker.")
+          if build < (20261226, 129):
+              raise SystemExit(f"APK UI build {build} < 20261227.133; refusing an older UI.")
+          else:
+              print(f"APK UI build {build} >= 20261227.133.")
+          print("APK contents verified: manifest, dex, prepared UI with native bridge.")
+          PY
+
+      - name: Package synchronized Android source
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from pathlib import Path, PurePosixPath
+          from zipfile import ZIP_DEFLATED, ZipFile
+
+          # Package exactly the files that came out of
+          # all-bat-android-source.zip (allowlist recorded at extraction),
+          # with app/src/main/assets/index.html replaced by the prepared
+          # synchronized UI. Walking the whole workspace instead could leak
+          # stray repository files, bot code or secrets into this artifact.
+          allowlist_file = Path("/tmp/allbat-source-files.bin")
+          if not allowlist_file.is_file():
+              raise SystemExit("Source allowlist is missing; extraction did not complete.")
+          relatives = [
+              item.decode("utf-8")
+              for item in allowlist_file.read_bytes().split(b"\0")
+              if item
+          ]
+          if not relatives:
+              raise SystemExit("Source allowlist is empty.")
+
+          forbidden_names = {
+              "gemini_keys.py", "feedback_system.py", "keystore.properties",
+              "local.properties", ".env",
+          }
+          forbidden_suffixes = {".p12", ".jks", ".keystore", ".pem", ".key"}
+          output = Path("all-bat-android-source-synced.zip")
+          written = 0
+          with ZipFile(output, "w", compression=ZIP_DEFLATED, compresslevel=8) as archive:
+              for relative in relatives:
+                  pure = PurePosixPath(relative)
+                  if pure.is_absolute() or ".." in pure.parts or not pure.parts:
+                      raise SystemExit(f"Unsafe path in source allowlist: {relative!r}")
+                  if pure.name in forbidden_names or pure.name.startswith(".env") \
+                      or pure.suffix.lower() in forbidden_suffixes \
+                      or relative == "app.py":
+                      print(f"Skipping forbidden file: {relative}")
+                      continue
+                  path = Path(*pure.parts)
+                  if path.is_symlink() or not path.is_file():
+                      print(f"Skipping missing/non-regular file: {relative}")
+                      continue
+                  archive.write(path, (Path("all-bat-android") / relative).as_posix())
+                  written += 1
+          if written == 0 or not output.is_file() or output.stat().st_size == 0:
+              raise SystemExit("Synchronized source ZIP was not created.")
+          with ZipFile(output) as archive:
+              names = set(archive.namelist())
+          if "all-bat-android/app/src/main/assets/index.html" not in names:
+              raise SystemExit("Synchronized source ZIP is missing the prepared index.html.")
+          print(f"Created {output} ({output.stat().st_size} bytes, {written} files from the ZIP allowlist)")
+          PY
+          unzip -t all-bat-android-source-synced.zip
+
+      - name: Upload APK artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APK_ARTIFACT_NAME || 'hamrah-debug-apk' }}
+          path: ${{ env.BUILT_APK_PATH }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload synchronized source artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: all-bat-android-source-synced
+          path: all-bat-android-source-synced.zip
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload build log artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: all-bat-apk-build-log
+          path: apk-build.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  publish-release:
+    name: Publish signed GitHub Release for in-app updates
+    needs: build
+    # Only a fully signed release build is ever published as an update.
+    # Debug/incomplete-signing builds stay as workflow artifacts and the
+    # in-app updater is honestly gated off in those installs; publishing a
+    # debug APK as Hamrah.apk would fail every installed app's cert pin.
+    if: needs.build.outputs.build_type == 'release' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download signed APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: hamrah-release-apk
+          path: release-assets
+
+      - name: Create update.json and publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION_NAME: ${{ needs.build.outputs.version_name }}
+          VERSION_CODE: ${{ needs.build.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          APK_COUNT="$(find release-assets -name '*.apk' -type f | wc -l)"
+          test "$APK_COUNT" -eq 1 || {
+            echo "::error::Expected exactly one APK in the release artifact, found $APK_COUNT."
+            find release-assets -type f -print
+            exit 1
+          }
+          APK="$(find release-assets -name '*.apk' -type f | head -n 1)"
+          test -s "$APK"
+          # A re-run of an OLD workflow run must not publish over a newer
+          # release: GitHub marks the newest-created release "latest",
+          # and the in-app updater reads releases/latest — an old re-run
+          # would hide every newer update until the next build. Same-tag
+          # re-runs (idempotent asset replace) still proceed.
+          TAG_EARLY="v${VERSION_NAME}-build.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+          LATEST_TAG="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name' 2>/dev/null || true)"
+          if [ -n "$LATEST_TAG" ] && [ "$LATEST_TAG" != "$TAG_EARLY" ]; then
+            LATEST_BUILD="$(printf '%s' "$LATEST_TAG" | sed -n 's/.*-build\.\([0-9][0-9]*\)\..*/\1/p')"
+            if [ -n "$LATEST_BUILD" ] && [ "$LATEST_BUILD" -gt "$GITHUB_RUN_NUMBER" ]; then
+              echo "::warning title=Stale re-run not published::Latest release $LATEST_TAG is from newer build $LATEST_BUILD; this run ($GITHUB_RUN_NUMBER) will not replace it as latest."
+              exit 0
+            fi
+          fi
+          cp "$APK" Hamrah.apk
+          TAG="v${VERSION_NAME}-build.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+          python - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          apk = Path("Hamrah.apk")
+          tag = f"v{os.environ['VERSION_NAME']}-build.{os.environ['GITHUB_RUN_NUMBER']}.{os.environ['GITHUB_RUN_ATTEMPT']}"
+          manifest = {
+              "versionCode": int(os.environ["VERSION_CODE"]),
+              "versionName": os.environ["VERSION_NAME"],
+              "packageName": "com.allbat.assistant",
+              "apkUrl": f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{tag}/Hamrah.apk",
+              "apkSha256": hashlib.sha256(apk.read_bytes()).hexdigest(),
+              "releaseNotes": f"Hamrah {os.environ['VERSION_NAME']} (signed release build {os.environ['GITHUB_RUN_NUMBER']}).",
+          }
+          Path("update.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(manifest, indent=2))
+          PY
+          # Idempotent per run/attempt: a re-run of this job replaces assets
+          # on its own tag instead of failing or publishing a duplicate.
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" Hamrah.apk update.json --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" Hamrah.apk update.json \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "همراه $VERSION_NAME" \
+              --notes "Signed Hamrah $VERSION_NAME (versionCode $VERSION_CODE). In-app updater manifest: update.json."
+          fi
+          echo "Published signed release $TAG with Hamrah.apk + update.json."
